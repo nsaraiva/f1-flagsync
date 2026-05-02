@@ -1,8 +1,19 @@
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT_ENCODING, USER_AGENT};
+use reqwest::{
+    cookie::Jar,
+    header::{HeaderMap, HeaderValue, ACCEPT_ENCODING, USER_AGENT},
+    Url,
+};
 use serde::Deserialize;
-use reqwest::cookie::Jar;
+use futures::{SinkExt, StreamExt};
+use serde_json::json;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::{
+    client::IntoClientRequest,
+    http::header::COOKIE,
+    Message,
+};
 use std::sync::Arc;
-
+use reqwest::cookie::CookieStore;
 #[derive(Debug, Deserialize)]
 struct NegotiateResponse {
     #[serde(rename = "Url")]
@@ -36,7 +47,13 @@ struct NegotiateResponse {
     long_poll_delay: Option<f64>,
 }
 
-pub async fn negotiate_live_timing_session() -> Result<(), Box<dyn std::error::Error>> {
+#[derive(Debug)]
+pub struct NegotiationContext {
+    pub connection_token: String,
+    pub cookie_header: String,
+}
+
+pub async fn negotiate_live_timing_session() -> Result<NegotiationContext, Box<dyn std::error::Error>> {
     let hub = r#"[{"name":"Streaming"}]"#;
     let connection_data = urlencoding::encode(hub);
 
@@ -52,7 +69,7 @@ pub async fn negotiate_live_timing_session() -> Result<(), Box<dyn std::error::E
     let cookie_jar = Arc::new(Jar::default());
     let client = reqwest::Client::builder()
         .default_headers(headers)
-        .cookie_provider(cookie_jar)
+        .cookie_provider(Arc::clone(&cookie_jar))
         .build()?;
 
     let response = client.get(&negotiate_url).send().await?;
@@ -73,6 +90,71 @@ pub async fn negotiate_live_timing_session() -> Result<(), Box<dyn std::error::E
         negotiate.transport_connect_timeout
     );
     println!("LongPollDelay: {:?}", negotiate.long_poll_delay);
+
+    let base_url = Url::parse("https://livetiming.formula1.com")?;
+    let cookie_header = cookie_jar
+        .cookies(&base_url)
+        .and_then(|v| v.to_str().ok().map(str::to_owned))
+        .unwrap_or_default();
+
+    Ok(NegotiationContext {
+        connection_token: negotiate.connection_token,
+        cookie_header,
+    })
+}
+
+pub async fn connect_live_timing_session() -> Result<(), Box<dyn std::error::Error>> {
+    // First, negotiate the connection
+    let ctx = negotiate_live_timing_session().await?;
+    println!("Token: {}", ctx.connection_token);
+    println!("Cookie: {}", ctx.cookie_header);
+
+    let hub = urlencoding::encode(r#"[{"name":"Streaming"}]"#);
+    let token = urlencoding::encode(&ctx.connection_token);
+
+    let ws_url = format!(
+        "wss://livetiming.formula1.com/signalr/connect?transport=webSockets&clientProtocol=1.5&connectionToken={}&connectionData={}",
+        token, hub
+    );
+
+    println!("Connecting to: {}", ws_url);
+    let mut request = ws_url.into_client_request()?;
+    request.headers_mut().insert("User-Agent", "BestHTTP".parse()?);
+    request.headers_mut().insert("Accept-Encoding", "gzip,identity".parse()?);
+    request.headers_mut().insert("Cookie", ctx.cookie_header.parse()?);
+    let (mut socket, _response) = match connect_async(request).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            println!("connect_async error: {}", e);
+            return Err(Box::new(e));
+        }
+    };
+    println!("WebSocket handshake status: {}", _response.status());
+    for (name, value) in _response.headers() {
+        println!("Handshake header: {}: {:?}", name, value);
+    }
+
+    let subscribe = json!({
+        "H": "Streaming",
+        "M": "Subscribe",
+        "A": [["TrackStatus"]],
+        "I": 1
+    });
+
+    socket.send(Message::Text(subscribe.to_string())).await?;
+
+    while let Some(msg) = socket.next().await {
+        match msg? {
+            Message::Text(text) => println!("TEXT: {}", text),
+            Message::Binary(bin) => println!("BINARY: {} bytes", bin.len()),
+            Message::Ping(_) | Message::Pong(_) => {},
+            Message::Close(frame) => { println!("CLOSE: {:?}", frame); break; },
+            _ => {}
+        }
+    }
+
+
+    println!("WebSocket stream ended (socket.next returned None)");
 
     Ok(())
 }
